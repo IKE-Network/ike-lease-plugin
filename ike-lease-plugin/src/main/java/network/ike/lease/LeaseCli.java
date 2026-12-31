@@ -41,6 +41,12 @@ public final class LeaseCli {
      */
     private static final long HISTORY_TIMEOUT_SECONDS = 120L;
 
+    /**
+     * Seconds to allow the question about files beyond the wait asked for:
+     * listing a large working set took up to 11 seconds when measured.
+     */
+    private static final long FILES_TIMEOUT_SECONDS = 60L;
+
     private final Path ikeDev;
 
     /**
@@ -104,6 +110,10 @@ public final class LeaseCli {
      * at half-life, which may refresh a sibling's history bundles, hence
      * the longer timeout.
      *
+     * <p>A free lease is also left alone while files of the machine that had
+     * it are still to come, so {@code false} alone does not say that another
+     * machine holds the working set; {@link #status} does.
+     *
      * @param workingSet the working-set directory name
      * @return {@code true} when this machine now holds the lease
      */
@@ -134,6 +144,73 @@ public final class LeaseCli {
     public boolean ensureConfirmed(String workingSet) {
         return run(CONFIRM_TIMEOUT_SECONDS, "ensure", workingSet, "--confirm")
                 .exitCode() == 0;
+    }
+
+    /** Whether the files of the machine that had a working set are here. */
+    public enum FilesAnswer {
+
+        /** They are, or there is no other machine to wait for. */
+        HERE,
+
+        /** They are known not to be, or not all of them. */
+        NOT_YET,
+
+        /** It cannot be told, and nothing is known to be missing. */
+        UNKNOWN
+    }
+
+    /**
+     * The protocol's answer about a working set's files.
+     *
+     * @param answer whether they are here
+     * @param detail the protocol's own explanation, for a person; may be
+     *               empty
+     */
+    public record FilesReport(FilesAnswer answer, String detail) { }
+
+    /**
+     * Asks whether the last edits of the machine that had a working set are
+     * here. Takes nothing. Never call it on the event dispatch thread.
+     *
+     * @param workingSet the working-set directory name
+     * @param seconds    how long to wait for them; zero to ask once
+     * @return the answer
+     */
+    public FilesReport files(String workingSet, int seconds) {
+        Result result = run(FILES_TIMEOUT_SECONDS + seconds, "files",
+                workingSet, "--wait", String.valueOf(seconds));
+        return switch (result.exitCode()) {
+            case 0 -> new FilesReport(FilesAnswer.HERE,
+                    result.stdout().trim());
+            case 1 -> new FilesReport(FilesAnswer.NOT_YET,
+                    result.stdout().trim());
+            case 3 -> new FilesReport(FilesAnswer.UNKNOWN,
+                    result.stdout().trim());
+            default -> new FilesReport(FilesAnswer.UNKNOWN,
+                    "The lease protocol did not answer.");
+        };
+    }
+
+    /**
+     * Takes a free or expired lease although files are still to come. Only
+     * ever the operator's decision.
+     *
+     * @param workingSet the working-set directory name
+     * @return {@code true} when this machine now holds the lease
+     */
+    public boolean takeWithoutFiles(String workingSet) {
+        return run("take", workingSet, "--without-files").exitCode() == 0;
+    }
+
+    /**
+     * Tells the machine that recalled a working set from this one how far
+     * the files here are. Call it once the last of them are saved.
+     *
+     * @param workingSet the working-set directory name
+     * @return {@code true} when announced
+     */
+    public boolean announce(String workingSet) {
+        return run("announce", workingSet).exitCode() == 0;
     }
 
     /**

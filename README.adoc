@@ -17,16 +17,18 @@ Two Maven modules, one reactor (artifact `network.ike:ike-lease`):
   materialization (`Materializer`), root ref alignment (`RefAligner` /
   `RefStamper`, ike-issues#1069), the origin manifest
   (`scripts/origins.conf` → `OriginManifest`), the reconciliation
-  daemon (`LeaseDaemon`, ike-issues#1006), and the headless CLIs
-  (`LeaseProtocolCli`, `MaterializeCli`). IntelliJ-free by
-  construction — `module-info` imports nothing from `com.intellij`.
+  daemon (`LeaseDaemon`, ike-issues#1006), the check that another
+  machine's last edits have arrived (`WorkingSetFiles`,
+  `SyncthingFiles`), and the headless CLIs (`LeaseProtocolCli`,
+  `MaterializeCli`). IntelliJ-free by construction — `module-info` imports nothing from `com.intellij`.
 
 | `ike-lease-plugin`
 | The IntelliJ host: a thin adapter contributing the trigger (the open
   gesture), the interaction surface (dialogs, balloons, progress), and
   IDE cleanup (VCS-mapping refresh). `LeaseProjectListener` +
   `LeaseWatcher` acquire/renew, `MaterializeOnOpen` materializes and
-  aligns after the confirmed acquisition, and `SiblingPrePushGuard`
+  aligns after the confirmed acquisition, `FilesOnOpen` waits for
+  another machine's last edits, and `SiblingPrePushGuard`
   refuses pushes from a sibling working set to a non-local remote
   (ike-issues#992).
 |===
@@ -52,6 +54,11 @@ There is no separate claim step to remember.
 | free or expired
 | acquired silently (confirmed), balloon confirms
 
+| free or expired, but files of the machine that had it are still on
+  their way
+| a warning says what is missing; acquired once they have arrived, or at
+  once with *Edit anyway*
+
 | held live by another machine
 | takeover dialog — take over, or continue read-only
 
@@ -73,6 +80,44 @@ state, tree-untouched in both directions:
 
 Closing a project releases its lease, so the next machine to open it
 acquires in silence rather than meeting a dialog.
+
+=== Waiting for another machine's last edits
+
+A lease record and the files it is about travel separately, and the
+record is usually faster. A returned working set can be free here while
+its last edits are still on their way. So the core asks Syncthing before
+it takes a working set that *another* machine had last.
+
+* The machine that returns a working set writes
+  `leases/<working-set>.files` beside the record. It first says
+  `scanning`. A small process of its own then has Syncthing scan the
+  working set a last time and rewrites the file as `complete`, with the
+  number of this machine's last change. The return itself waits for none
+  of that.
+* The machine that takes it compares that number with the last one
+  Syncthing received from the other machine, and then looks for files of
+  this working set that it has yet to fetch. Other working sets' files
+  hold nobody up. Files still to be removed do not count.
+* Files that are known to be missing refuse the take: `ensure` and
+  `take` exit 1 with the reason. Going on without them is the human's
+  decision, never a tool's: *Edit anyway*, or
+  `lease.sh take <ws> --without-files`.
+* Where it cannot be told, the take goes on and says so. That is the case
+  when the other machine stopped without returning, runs `ike-lease` 8 or
+  earlier, or when Syncthing here does not answer.
+* A recall is as immediate as ever. The recalled IDE saves, closes, and
+  then announces its last change the same way (`lease.sh announce`); the
+  recalling IDE waits up to two minutes for it and tells the result.
+
+`lease.sh files <ws> [--wait <seconds>]` asks the question alone: exit 0
+the files are here, 1 not yet, 3 it cannot be told.
+
+Known limits: a recall from a machine where no IDE had the project open
+is not announced. A number is only ever compared with what came from the
+machine itself, so if that machine sleeps while a third one passes its
+files on, the answer stays "not yet". Resetting Syncthing's database on
+the machine that returned makes its numbers start again, with the same
+effect. In both cases the human can go on without waiting.
 
 === The build lock around IDE compiles
 
@@ -201,10 +246,19 @@ the design topic and the closed issues):
   `IKE-Network/ike-lease-plugin`, per-machine installs via
   `setup-machine.sh`, no cascade registration by design.
 
-One operational caveat that stays true: lease propagation is prompt
-(seconds) *when the sync layer is idle*, and minutes when Syncthing is
-mid-scan of the whole folder — the design does not assume better,
-which is what the confirmed-acquisition settle window is for.
+One operational caveat: Syncthing works on one folder one step at a
+time. As part of the large folder, a lease record waited up to 21
+minutes behind other files on 2026-12-24. Since that day `leases/` is a
+Syncthing folder of its own (`ike-leases`), and a record arrives within
+seconds even while the large folder is busy. The confirmed-acquisition
+settle window covers those seconds.
+
+== The tests with two real Syncthings
+
+`SyncthingFilesTest` hands working sets between two Syncthings that it
+starts itself, in temporary folders and on free loopback ports. They know
+only each other. It is skipped where Syncthing is not installed;
+`IKE_SYNCTHING` can name the program.
 
 == Testing the takeover end to end
 
@@ -220,5 +274,6 @@ The same protocol is exercisable from the command line at any time:
 ----
 ~/ike-dev/scripts/lease.sh list
 ~/ike-dev/scripts/lease.sh status ike-komet-wsr
-~/ike-dev/scripts/lease.sh acquire ike-komet-wsr --force
+~/ike-dev/scripts/lease.sh files ike-komet-wsr
+~/ike-dev/scripts/lease.sh recall ike-komet-wsr
 ----

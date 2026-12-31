@@ -156,6 +156,7 @@ public final class LeaseDaemon {
             }
             garbageCollect(ws, record.get());
         }
+        collectAnnouncements();
 
         long lastProbe = parseLong(state.getProperty("lastProbe", "0"));
         long now = Instant.now().getEpochSecond();
@@ -203,6 +204,31 @@ public final class LeaseDaemon {
         } else {
             log.add("GC: " + ws + " has no tree here but its record is "
                     + "live — presumed still syncing, left alone");
+        }
+    }
+
+    /**
+     * Collects announcements about files ({@link FilesAnnouncement}) that
+     * have neither a record nor a working set any more.
+     */
+    private void collectAnnouncements() {
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(
+                ikeDev.resolve("leases"), "*" + FilesAnnouncement.SUFFIX)) {
+            for (Path file : stream) {
+                String name = file.getFileName().toString();
+                String ws = name.substring(0, name.length()
+                        - FilesAnnouncement.SUFFIX.length());
+                if (Files.isRegularFile(file)
+                        && !Files.exists(leaseFile(ws))
+                        && !Files.isDirectory(ikeDev.resolve(ws))) {
+                    Files.deleteIfExists(file);
+                    log.add("GC: removed the announcement for missing "
+                            + "working set " + ws);
+                }
+            }
+        } catch (IOException e) {
+            log.add("GC: could not look for announcements: "
+                    + e.getMessage());
         }
     }
 

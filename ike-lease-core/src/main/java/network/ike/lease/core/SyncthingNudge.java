@@ -1,15 +1,11 @@
 package network.ike.lease.core;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Optional;
+
+import network.ike.lease.core.SyncthingClient.Folder;
 
 /**
  * Tells the local Syncthing to scan {@code leases/} right now, instead of
@@ -23,15 +19,18 @@ import java.util.regex.Pattern;
  * the process exits immediately after — exactly what a peer running the
  * command over ssh does.
  *
+ * <p>Since 2026-12-24 {@code leases/} is a Syncthing folder of its own, so
+ * the scan is asked of whichever folder holds it. {@code ike-lease} 8 and
+ * earlier always ask the large folder, which now ignores {@code leases/}
+ * and answers only when its other work allows.
+ *
  * <p>Best-effort and non-fatal, like the shell original: no Syncthing
- * config, no curl-equivalent reachability, or any error at all, and the
- * lease is still written and still eventually syncs.
+ * config, no reachability, or any error at all, and the lease is still
+ * written and still eventually syncs.
  */
 final class SyncthingNudge {
 
-    private static final Pattern API_KEY = Pattern.compile("<apikey>([^<]+)");
-    private static final Pattern FOLDER = Pattern.compile(
-            "<folder id=\"([^\"]+)\" label=\"[^\"]*\" path=\"[^\"]*ike-dev\"");
+    private static final Duration LIMIT = Duration.ofSeconds(2);
 
     private SyncthingNudge() { }
 
@@ -39,36 +38,19 @@ final class SyncthingNudge {
      * Fires the targeted scan of {@code leases/}, swallowing every
      * failure.
      *
-     * @param home the home directory whose Syncthing config to consult
+     * @param ikeDev the development-folder root
+     * @param home   the home directory whose Syncthing config to consult
      */
-    static void nudge(Path home) {
+    static void nudge(Path ikeDev, Path home) {
+        Path leases = ikeDev.resolve("leases");
         try {
-            Path config = home.resolve(
-                    "Library/Application Support/Syncthing/config.xml");
-            if (!Files.isRegularFile(config)) {
-                config = home.resolve(".config/syncthing/config.xml");
+            Optional<SyncthingClient> client = SyncthingClient.find(home);
+            Optional<Folder> folder = client.flatMap(c -> c.folderOf(leases));
+            if (folder.isPresent()) {
+                client.get().scan(folder.get().id(),
+                        folder.get().nameOf(leases), LIMIT);
             }
-            if (!Files.isRegularFile(config)) {
-                return;
-            }
-            String xml = Files.readString(config, StandardCharsets.UTF_8);
-            Matcher key = API_KEY.matcher(xml);
-            Matcher folder = FOLDER.matcher(xml);
-            if (!key.find() || !folder.find()) {
-                return;
-            }
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("http://127.0.0.1:8384/rest/db/scan?folder="
-                            + folder.group(1) + "&sub=leases"))
-                    .header("X-API-Key", key.group(1))
-                    .timeout(Duration.ofSeconds(2))
-                    .POST(HttpRequest.BodyPublishers.noBody())
-                    .build();
-            HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(2))
-                    .build()
-                    .send(request, HttpResponse.BodyHandlers.discarding());
-        } catch (Exception e) {
+        } catch (IOException e) {
             // Best-effort by contract.
         }
     }

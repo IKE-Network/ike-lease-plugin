@@ -18,13 +18,16 @@ import network.ike.lease.core.RefAligner.Status;
  * <p>A sibling arriving from another machine has the other machine's
  * commits in its synced tree but not in its {@code .git}, so the tree
  * reads as a mass of uncommitted changes. For each bundle the aligner
- * fetches the bundle's head into a side ref and, when the local branch is
- * an ancestor of it, moves the branch there and runs {@code reset --mixed}
+ * fetches the bundle's head into a side ref and, when moving the local
+ * branch there orphans nothing, moves it and runs {@code reset --mixed}
  * — the tree is never written, exactly as the root aligner works
  * ({@link RefAligner}).
  *
- * <p>Every decision point refuses and reports: local commits the bundle
- * lacks block the move rather than being orphaned; a bundle needing
+ * <p>Every decision point refuses and reports: a commit that exists only
+ * in this sibling blocks the move rather than being orphaned. Commits the
+ * local parent also has do not: a freshly materialized sibling starts at
+ * the parent's current {@code main}, which may have moved on since the
+ * sibling was cut, and those commits stay in the parent. A bundle needing
  * commits this repository does not have, even after fetching from the
  * local parent, is reported with nothing moved. A tree that still differs
  * from the bundle's head after the move is not an error: it is
@@ -182,15 +185,23 @@ public final class SiblingAligner {
             return new Entry(reportPath, Status.ALIGNED,
                     "local is ahead of the bundle");
         }
+        String parentsOwn = "";
         if (!isAncestor(repoDir, currentHead, head.commit())) {
-            String count = countRange(repoDir, head.commit(), currentHead);
-            deleteSideRef(repoDir, head);
-            return new Entry(reportPath, Status.DIVERGED_REFUSED,
-                    count + " local-only commit(s) on " + currentBranch
-                            + " would be orphaned by moving to "
-                            + shortHash(head.commit()) + "; reconcile by hand "
-                            + "(git log " + shortHash(head.commit())
-                            + "..HEAD) and re-run");
+            String count = countLocalOnly(repoDir, head.commit(), currentHead);
+            if (count.equals("0")) {
+                parentsOwn = "; left behind "
+                        + countRange(repoDir, head.commit(), currentHead)
+                        + " newer commit(s) the local parent has";
+            } else {
+                deleteSideRef(repoDir, head);
+                return new Entry(reportPath, Status.DIVERGED_REFUSED,
+                        count + " local-only commit(s) on " + currentBranch
+                                + " would be orphaned by moving to "
+                                + shortHash(head.commit())
+                                + "; reconcile by hand (git log "
+                                + shortHash(head.commit())
+                                + "..HEAD) and re-run");
+            }
         }
         List<List<String>> commands = List.of(
                 List.of("update-ref", "-m", "ike-lease: align to sibling bundle",
@@ -215,7 +226,7 @@ public final class SiblingAligner {
                         + "work the sync layer carried, or sync still arriving";
         return new Entry(reportPath, Status.MOVED,
                 head.branch() + ": " + shortHash(currentHead) + " → "
-                        + shortHash(head.commit()) + delta);
+                        + shortHash(head.commit()) + parentsOwn + delta);
     }
 
     /**
@@ -265,6 +276,56 @@ public final class SiblingAligner {
                                String descendant) {
         return git.run(repoDir, List.of("merge-base", "--is-ancestor",
                 ancestor, descendant)).ok();
+    }
+
+    /**
+     * Counts the commits that moving the branch from {@code currentHead}
+     * to {@code target} would orphan: those neither {@code target} nor any
+     * branch of the local parent reaches.
+     *
+     * <p>When the first count is not zero the parent is fetched and the
+     * count repeated, since the parent may have moved on again and its
+     * branch heads may not be here yet.
+     *
+     * @return the count, or {@code "?"} when git could not tell — which,
+     *         not being zero, refuses the move
+     */
+    private String countLocalOnly(Path repoDir, String target,
+                                  String currentHead) {
+        String count = countBeyondParent(repoDir, target, currentHead);
+        if (!count.equals("0")) {
+            git.run(repoDir, List.of("fetch", "--quiet", "origin"));
+            count = countBeyondParent(repoDir, target, currentHead);
+        }
+        return count;
+    }
+
+    /**
+     * Counts the commits of {@code currentHead} that neither {@code target}
+     * nor a branch of the parent reaches. The parent itself is asked for
+     * its branch heads: a remote-tracking ref outlives a branch deleted in
+     * the parent, and would vouch for a commit only this repository has.
+     */
+    private String countBeyondParent(Path repoDir, String target,
+                                     String currentHead) {
+        // --ignore-missing is for parent heads not fetched yet; it must
+        // not turn an unreadable local head into "nothing local".
+        if (!commitPresent(repoDir, currentHead)) {
+            return "?";
+        }
+        GitResult parentHeads = git.run(repoDir,
+                List.of("ls-remote", "--heads", "origin"));
+        List<String> command = new ArrayList<>(List.of("rev-list", "--count",
+                "--ignore-missing", currentHead, "^" + target));
+        if (parentHeads.ok()) {
+            parentHeads.stdout().lines()
+                    .map(line -> "^" + line.split("\\s+")[0])
+                    .filter(exclusion -> exclusion.length() > 1)
+                    .distinct()
+                    .forEach(command::add);
+        }
+        GitResult count = git.run(repoDir, command);
+        return count.ok() ? count.stdoutTrimmed() : "?";
     }
 
     private String countRange(Path repoDir, String excluded,

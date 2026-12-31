@@ -10,6 +10,7 @@
  */
 module network.ike.lease.core {
     requires java.net.http;
+    requires java.xml;
 
     exports network.ike.lease.core;
 }

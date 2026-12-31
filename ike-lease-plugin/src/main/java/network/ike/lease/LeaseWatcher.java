@@ -130,11 +130,13 @@ public final class LeaseWatcher implements Disposable {
                 continue;
             }
             // One call does both jobs: it renews the lease when this
-            // machine holds it, reclaims it when it is free or stale, and
-            // reports false only when another machine holds it live —
-            // which is the one case where this machine must stand down.
-            if (!lease.ensure(workingSet)) {
-                standDown(project, workingSet, lease);
+            // machine holds it, and takes it when it is free or stale. It
+            // also reports false when the files of a free working set are
+            // still to come, so the state is asked: only a working set
+            // that another machine holds live is one to stand down from.
+            if (!lease.ensure(workingSet)
+                    && lease.status(workingSet) == LeaseState.LIVE) {
+                standDown(project, workingSet, lease, true);
             }
         }
     }
@@ -166,8 +168,12 @@ public final class LeaseWatcher implements Disposable {
      * @param project    the project to save and close
      * @param workingSet the working-set directory name
      * @param lease      the bridge used to describe the current holder
+     * @param recalled   whether this machine held the working set until
+     *                   another recalled it; that machine is then told how
+     *                   far the files here are, once they are saved
      */
-    static void standDown(Project project, String workingSet, LeaseCli lease) {
+    static void standDown(Project project, String workingSet, LeaseCli lease,
+                          boolean recalled) {
         if (!STANDING_DOWN.add(project)) {
             return;                     // already queued for this project
         }
@@ -193,6 +199,10 @@ public final class LeaseWatcher implements Disposable {
                                 + " — documents saved and the project is closing so the "
                                 + "holder receives your work.");
                 ProjectManager.getInstance().closeAndDispose(project);
+                if (recalled) {
+                    ApplicationManager.getApplication().executeOnPooledThread(
+                            () -> lease.announce(workingSet));
+                }
             } finally {
                 STANDING_DOWN.remove(project);
             }

@@ -13,6 +13,9 @@ import org.jetbrains.annotations.NotNull;
 
 import java.nio.file.Path;
 
+import network.ike.lease.LeaseCli.FilesAnswer;
+import network.ike.lease.LeaseCli.FilesReport;
+
 /**
  * Makes opening a project the act of taking its lease, and closing it the
  * act of returning it.
@@ -30,6 +33,10 @@ import java.nio.file.Path;
  * loser is never told, so without the read-back the IDE would open on a
  * working set another machine owns. The wait costs about 25 seconds and
  * runs in the background, alongside indexing, where it is invisible.
+ *
+ * <p>The lease can arrive before the files it is about. A working set that
+ * another machine had is therefore taken only once its files are here
+ * ({@link FilesOnOpen}).
  */
 public final class LeaseProjectListener implements ProjectManagerListener {
 
@@ -84,6 +91,15 @@ public final class LeaseProjectListener implements ProjectManagerListener {
             @Override
             public void run(@NotNull ProgressIndicator indicator) {
                 indicator.setIndeterminate(true);
+                LeaseState state = lease.status(workingSet);
+                FilesReport files = null;
+                if (state == LeaseState.FREE || state == LeaseState.EXPIRED) {
+                    files = FilesOnOpen.beforeTake(project, lease, workingSet,
+                            indicator).orElse(null);
+                    if (files == null) {
+                        return;     // closed while waiting; nothing was taken
+                    }
+                }
                 indicator.setText("Waiting for the sync layer to settle…");
                 boolean held = lease.ensureConfirmed(workingSet);
                 if (held) {
@@ -97,10 +113,9 @@ public final class LeaseProjectListener implements ProjectManagerListener {
                             indicator);
                 }
                 if (held) {
+                    FilesReport known = files;
                     ApplicationManager.getApplication().invokeLater(() ->
-                            LeaseNotifier.info(project, "Lease taken",
-                                    workingSet + " is now held by "
-                                            + lease.machineId() + "."));
+                            tellTaken(project, lease, workingSet, known));
                 } else {
                     // The take was written and then lost: another
                     // machine's take landed inside the window. Same
@@ -113,6 +128,19 @@ public final class LeaseProjectListener implements ProjectManagerListener {
                 }
             }
         });
+    }
+
+    private static void tellTaken(Project project, LeaseCli lease,
+                                  String workingSet, FilesReport files) {
+        String taken = workingSet + " is now held by " + lease.machineId()
+                + ".";
+        if (files == null || files.answer() == FilesAnswer.HERE) {
+            LeaseNotifier.info(project, "Lease taken", taken);
+        } else {
+            LeaseNotifier.warn(project,
+                    "Lease taken: the last edits may not be here",
+                    taken + "<br/>" + FilesOnOpen.escape(files.detail()));
+        }
     }
 
     /**
@@ -167,12 +195,13 @@ public final class LeaseProjectListener implements ProjectManagerListener {
                     workingSet + " is now held by " + lease.machineId()
                             + ". The other machine will save and close it.");
             MaterializeOnOpen.runInBackground(project, lease, workingSet);
+            FilesOnOpen.afterRecall(project, lease, workingSet);
             return;
         }
         // Declined, or the recall write failed. Either way this machine
         // does not hold the working set, so it stands down the same way the
         // watcher would — immediately, rather than up to a sweep later.
-        LeaseWatcher.standDown(project, workingSet, lease);
+        LeaseWatcher.standDown(project, workingSet, lease, false);
     }
 
     /**
@@ -222,15 +251,17 @@ public final class LeaseProjectListener implements ProjectManagerListener {
                     .notify(project);
         }
 
-        static void notification(Project project, String title, String content,
-                                 NotificationType type,
-                                 com.intellij.notification.NotificationAction action) {
+        static com.intellij.notification.Notification notification(
+                Project project, String title, String content,
+                NotificationType type,
+                com.intellij.notification.NotificationAction action) {
             com.intellij.notification.Notification notification =
                     NotificationGroupManager.getInstance()
                             .getNotificationGroup("IKE Working-Set Leases")
                             .createNotification(title, content, type);
             notification.addAction(action);
             notification.notify(project);
+            return notification;
         }
     }
 }

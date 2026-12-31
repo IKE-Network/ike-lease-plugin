@@ -10,7 +10,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.stream.Stream;
 
 import network.ike.lease.core.RefAligner.AlignReport;
@@ -203,6 +207,82 @@ class SiblingHistoryTest {
     }
 
     @Test
+    void aFreshlyMaterializedSiblingAlignsAlthoughItsParentMovedOn()
+            throws IOException {
+        String aHead = siblingArrivesBareOnBAfterItsParentMovedOn();
+        SortedMap<String, String> before = tree(b.sibling());
+
+        assertEquals(0, cli("materialize"), "nothing is refused");
+
+        assertEquals(aHead, head(b.sibling()));
+        assertEquals(BRANCH, git(b.sibling(), "symbolic-ref", "--short",
+                "HEAD"));
+        assertEquals(before, tree(b.sibling()), "the tree is never written");
+        assertEquals("", status(b.sibling()),
+                "the tree is exactly A's last commit");
+        assertEquals(head(b.parent()),
+                git(b.sibling(), "rev-parse", "refs/heads/main"),
+                "the sibling's main stays at the parent's");
+    }
+
+    @Test
+    void aLocalOnlyCommitOnTopOfTheParentsNewCommitsStillRefuses()
+            throws IOException {
+        siblingArrivesBareOnBAfterItsParentMovedOn();
+        materializeWithoutAligning();
+        commit(b.sibling(), "b.txt", "on B\n", "exists only in B's sibling");
+        String bHead = head(b.sibling());
+        SortedMap<String, String> before = tree(b.sibling());
+
+        AlignReport report = aligner(b).align(new WorkingSetName(SIBLING));
+
+        assertEquals(Status.DIVERGED_REFUSED,
+                report.entries().getFirst().status());
+        assertTrue(report.entries().getFirst().detail().startsWith(
+                "1 local-only commit(s)"), "the parent's own commits are not "
+                + "counted: " + report.entries());
+        assertEquals(bHead, head(b.sibling()), "the refusal moved nothing");
+        assertEquals(before, tree(b.sibling()));
+        assertEquals(1, cli("materialize"), "the CLI reports the refusal");
+    }
+
+    @Test
+    void aParentThatMovedOnAgainSinceMaterializingIsFetchedBeforeRefusing()
+            throws IOException {
+        String aHead = siblingArrivesBareOnBAfterItsParentMovedOn();
+        materializeWithoutAligning();
+        parentMovesOn("parent, updated twice\n");
+
+        AlignReport report = aligner(b).align(new WorkingSetName(SIBLING));
+
+        assertEquals(Status.MOVED, report.entries().getFirst().status(),
+                report.entries().toString());
+        assertEquals(aHead, head(b.sibling()));
+    }
+
+    @Test
+    void aCommitOnlyARemovedParentBranchHadStillRefuses()
+            throws IOException {
+        siblingArrivesBareOnBAfterItsParentMovedOn();
+        materializeWithoutAligning();
+        commit(b.sibling(), "b.txt", "on B\n", "pushed, then dropped there");
+        String bHead = head(b.sibling());
+        git(b.sibling(), "push", "--quiet", "origin", BRANCH);
+        git(b.parent(), "branch", "-D", BRANCH);
+        assertEquals(bHead, git(b.sibling(), "rev-parse",
+                "refs/remotes/origin/" + BRANCH),
+                "the sibling still remembers the parent's removed branch");
+
+        AlignReport report = aligner(b).align(new WorkingSetName(SIBLING));
+
+        assertEquals(Status.DIVERGED_REFUSED,
+                report.entries().getFirst().status(),
+                "what the parent has is asked of the parent, not of a "
+                        + "tracking ref that outlived its branch");
+        assertEquals(bHead, head(b.sibling()));
+    }
+
+    @Test
     void renewRewritesBundlesOnlyWhenHeadsMoved() throws IOException {
         take(a);
         commit(a.sibling(), "a.txt", "on A\n", "first change on A");
@@ -268,6 +348,75 @@ class SiblingHistoryTest {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /**
+     * A commits in the sibling and returns it; B receives the tree and
+     * the bundle with no git state, after B's parent gained a commit the
+     * sibling was not cut from.
+     *
+     * @return the commit the bundle carries
+     */
+    private String siblingArrivesBareOnBAfterItsParentMovedOn()
+            throws IOException {
+        take(a);
+        commit(a.sibling(), "a.txt", "on A\n", "change made on A");
+        String aHead = head(a.sibling());
+        assertEquals(0, a.protocol().returnLease(SIBLING).exitCode());
+        parentMovesOn("parent, updated\n");
+        deleteRecursively(b.sibling());
+        sync(a, b);
+        // The record ws:feature-start-sibling wrote, carried by sync.
+        write(b.sibling().resolve(".ike/parent-workspace"),
+                "../" + PARENT + "\n");
+        assertFalse(Files.exists(b.sibling().resolve(".git")));
+        return aHead;
+    }
+
+    private void parentMovesOn(String readme) throws IOException {
+        Path seed = tempDir.resolve("seed");
+        commit(seed, "readme.txt", readme, "parent moves ahead");
+        git(seed, "push", "--quiet", "origin", "main");
+        git(b.parent(), "pull", "--quiet", "--ff-only", "origin", "main");
+    }
+
+    private void materializeWithoutAligning() {
+        MaterializeReport report = new Materializer(b.ikeDev(), git,
+                OriginManifest.load(b.ikeDev()), line -> { })
+                .materialize(new WorkingSetName(SIBLING));
+        assertTrue(report.ok(), report.entries().toString());
+        configure(b.sibling());
+        assertEquals(head(b.parent()), head(b.sibling()),
+                "a fresh sibling starts at the parent's current main");
+    }
+
+    private int cli(String verb) {
+        return MaterializeCli.run(new String[] {verb, SIBLING, "--ike-dev",
+                b.ikeDev().toString()}, null);
+    }
+
+    /** Every file outside {@code .git}, by path, with its bytes in hex. */
+    private static SortedMap<String, String> tree(Path root)
+            throws IOException {
+        SortedMap<String, String> files = new TreeMap<>();
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Path file : walk.filter(Files::isRegularFile).toList()) {
+                Path relative = root.relativize(file);
+                if (!relative.startsWith(".git")) {
+                    files.put(relative.toString(), HexFormat.of()
+                            .formatHex(Files.readAllBytes(file)));
+                }
+            }
+        }
+        return files;
+    }
+
+    private static void deleteRecursively(Path root) throws IOException {
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(path);
+            }
+        }
+    }
 
     private Machine machine(String id) throws IOException {
         Path home = tempDir.resolve(id);

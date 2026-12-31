@@ -1,6 +1,7 @@
 package network.ike.lease.core;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 
@@ -26,7 +27,7 @@ public final class LeaseProtocolCli {
     /**
      * Entry point.
      *
-     * @param args {@code status|ensure|take|renew|return|recall|list|resolve}
+     * @param args {@code status|ensure|take|renew|return|recall|files|announce|list|resolve}
      *             with their arguments; the v2 verbs are accepted as
      *             aliases
      */
@@ -67,7 +68,8 @@ public final class LeaseProtocolCli {
                     : protocol.status(rest.get(0));
             case "take" -> rest.isEmpty() ? null
                     : protocol.take(rest.get(0), rest.contains("--quiet"),
-                            rest.contains("--confirm"));
+                            rest.contains("--confirm"),
+                            rest.contains("--without-files"));
             case "recall" -> rest.isEmpty() ? null
                     : protocol.recall(rest.get(0), rest.contains("--quiet"),
                             rest.contains("--confirm"));
@@ -85,6 +87,10 @@ public final class LeaseProtocolCli {
                     : protocol.renew(rest.get(0));
             case "return", "release" -> rest.isEmpty() ? null   // release: v2 alias
                     : protocol.returnLease(rest.get(0));
+            case "files" -> rest.isEmpty() ? null
+                    : protocol.files(rest.get(0), waitOf(rest));
+            case "announce" -> rest.isEmpty() ? null
+                    : protocol.announce(rest.get(0));
             case "list" -> protocol.list();
             case "resolve" -> rest.isEmpty() ? null
                     : protocol.resolve(rest.get(0));
@@ -104,13 +110,19 @@ public final class LeaseProtocolCli {
 
                   status  <ws>              describe the lease; exit 1 if held live elsewhere
                   ensure  <ws> [--confirm]  hold it if that needs no human decision
-                  take    <ws> [--quiet] [--confirm]
-                                            take a free or expired lease
+                  take    <ws> [--quiet] [--confirm] [--without-files]
+                                            take a free or expired lease, once the
+                                            files of the machine that had it are here
                   renew   <ws>              refresh the renewal stamp
                   return  <ws>              return a lease this machine holds
                   recall  <ws> [--quiet] [--confirm]
                                             take a lease held live elsewhere —
                                             the human's decision, never automatic
+                  files   <ws> [--wait <seconds>]
+                                            are the files of the machine that had it
+                                            here? exit 0 yes, 1 not yet, 3 cannot tell
+                  announce <ws>             after a recall elsewhere: tell the other
+                                            machines how far the files here are
                   list                      every lease record and its state
                   resolve <path>            the working set a path belongs to
 
@@ -123,8 +135,18 @@ public final class LeaseProtocolCli {
                 + """
                              another machine's claim won. For consequential steps
                              only — never the per-tool-call fence.
+                  --without-files
+                             take it although files are still to come — the
+                             human's decision, never automatic
                 """);
         return 2;
+    }
+
+    /** The seconds after {@code --wait}, or zero. */
+    private static Duration waitOf(List<String> args) {
+        int at = args.indexOf("--wait");
+        return Duration.ofSeconds(at < 0 || at + 1 >= args.size() ? 0L
+                : parseSettle(args.get(at + 1), 0L));
     }
 
     private static String orDefault(String value, String fallback) {

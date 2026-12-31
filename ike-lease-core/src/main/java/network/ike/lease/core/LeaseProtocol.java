@@ -6,6 +6,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -14,6 +15,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import network.ike.lease.core.WorkingSetFiles.Answer;
 
 /**
  * The working-set lease protocol — the exact Java port of
@@ -47,6 +50,12 @@ import java.util.regex.Pattern;
  * beside the record (IKE-Network/ike-issues#1216): renewing refreshes the
  * bundles of members whose head moved, and returning writes them all, so
  * the next machine can align its refs to commits it has never seen.
+ *
+ * <p>A record and the files it is about travel separately, so a returned
+ * working set can be free here before its last edits are. A machine
+ * therefore takes a working set that another machine had only when the
+ * files are here, as far as {@link WorkingSetFiles} can tell. Whether to
+ * go on without them is a human's decision, like a recall.
  */
 public final class LeaseProtocol {
 
@@ -65,6 +74,11 @@ public final class LeaseProtocol {
     private static final Pattern TTL = Pattern.compile("^PT(\\d+)([HMS])$");
     private static final List<String> EXCLUDED_ROOTS =
             List.of("leases", "scripts", "notes", ".stfolder", ".stversions");
+    private static final WorkingSetFiles.Arrival NOT_ASKED =
+            new WorkingSetFiles.Arrival(Answer.NOT_SYNCED, "");
+
+    /** How often {@link #files} looks again while it waits. */
+    private static final long FILES_POLL_MILLIS = 2_000L;
 
     private final Path ikeDev;
     private final Path home;
@@ -72,6 +86,7 @@ public final class LeaseProtocol {
     private final String defaultTtl;
     private final long settleSeconds;
     private final GitRunner git;
+    private final WorkingSetFiles files;
 
     /**
      * Creates a protocol instance.
@@ -108,12 +123,35 @@ public final class LeaseProtocol {
     public LeaseProtocol(Path ikeDev, Path home, Path workingDirectory,
                          String defaultTtl, long settleSeconds,
                          GitRunner git) {
+        this(ikeDev, home, workingDirectory, defaultTtl, settleSeconds, git,
+                new SyncthingFiles(ikeDev, home));
+    }
+
+    /**
+     * Creates a protocol instance with an explicit answer to whether a
+     * working set's files have arrived.
+     *
+     * @param ikeDev           the development-folder root
+     * @param home             the home directory (machine identity,
+     *                         Syncthing config)
+     * @param workingDirectory base for resolving relative paths in
+     *                         {@link #resolve}
+     * @param defaultTtl       the ttl written into every record
+     * @param settleSeconds    the confirm read-back's settle window
+     * @param git              runs git for sibling bundles
+     * @param files            tells whether another machine's last edits
+     *                         are here, and announces this machine's
+     */
+    public LeaseProtocol(Path ikeDev, Path home, Path workingDirectory,
+                         String defaultTtl, long settleSeconds,
+                         GitRunner git, WorkingSetFiles files) {
         this.ikeDev = ikeDev;
         this.home = home;
         this.workingDirectory = workingDirectory;
         this.defaultTtl = defaultTtl;
         this.settleSeconds = settleSeconds;
         this.git = git;
+        this.files = files;
     }
 
     // ── verbs ───────────────────────────────────────────────────────
@@ -139,7 +177,8 @@ public final class LeaseProtocol {
     /**
      * Takes the lease when it is free or expired — optimistically, unless
      * {@code confirm}. A lease held live elsewhere is refused with the
-     * {@code recall} command that would take it.
+     * {@code recall} command that would take it, and one whose files are
+     * known not to be here yet is refused with the reason.
      *
      * @param workingSet the working-set name
      * @param quiet      suppress success chatter
@@ -147,7 +186,24 @@ public final class LeaseProtocol {
      * @return the outcome
      */
     public Outcome take(String workingSet, boolean quiet, boolean confirm) {
-        return takeOrRecall(workingSet, false, quiet, confirm);
+        return take(workingSet, quiet, confirm, false);
+    }
+
+    /**
+     * Takes the lease as {@link #take(String, boolean, boolean)} does, and
+     * on request with whatever files are here. Going on without another
+     * machine's last edits is always the human's decision — never called
+     * so on a tool's own initiative.
+     *
+     * @param workingSet   the working-set name
+     * @param quiet        suppress success chatter
+     * @param confirm      read the record back after the settle window
+     * @param withoutFiles take it even when files are still to come
+     * @return the outcome
+     */
+    public Outcome take(String workingSet, boolean quiet, boolean confirm,
+                        boolean withoutFiles) {
+        return takeOrRecall(workingSet, false, quiet, confirm, withoutFiles);
     }
 
     /**
@@ -161,16 +217,25 @@ public final class LeaseProtocol {
      * @return the outcome
      */
     public Outcome recall(String workingSet, boolean quiet, boolean confirm) {
-        return takeOrRecall(workingSet, true, quiet, confirm);
+        return takeOrRecall(workingSet, true, quiet, confirm, true);
     }
 
     private Outcome takeOrRecall(String workingSet, boolean recall,
-                                 boolean quiet, boolean confirm) {
+                                 boolean quiet, boolean confirm,
+                                 boolean withoutFiles) {
         StringBuilder out = new StringBuilder();
         StringBuilder err = new StringBuilder();
         Optional<String> me = machineId(err);
         if (me.isEmpty()) {
             return new Outcome(2, out.toString(), err.toString());
+        }
+        // Asked first, and the state read afterwards: the question can take
+        // seconds, and another machine may take the working set meanwhile.
+        WorkingSetFiles.Arrival arrival = withoutFiles ? NOT_ASKED
+                : arrivalForTake(workingSet, me.get(), err);
+        if (arrival.answer() == Answer.NOT_YET) {
+            err.append(notHere(workingSet, arrival));
+            return new Outcome(1, out.toString(), err.toString());
         }
         String state = state(workingSet, err);
         Optional<LeaseRecord> record = LeaseRecord.read(leaseFile(workingSet));
@@ -209,6 +274,9 @@ public final class LeaseProtocol {
                             .append(" (epoch ").append(epoch)
                             .append(", holder ").append(me.get())
                             .append(")\n");
+                    if (!arrival.detail().isEmpty()) {
+                        out.append(arrival.detail()).append('\n');
+                    }
                 }
             }
             case "LIVE" -> {
@@ -231,6 +299,11 @@ public final class LeaseProtocol {
                             .append(" from ").append(prev)
                             .append(" (epoch ").append(epoch).append(") — ")
                             .append(prev).append(" is fenced\n");
+                    if (files.synced(workingSet)) {
+                        out.append("Its last edits are still to come. To wait "
+                                + "for them:\n  lease.sh files '")
+                                .append(workingSet).append("' --wait 120\n");
+                    }
                 }
             }
             default -> {
@@ -244,13 +317,136 @@ public final class LeaseProtocol {
     }
 
     /**
+     * Finds out whether the files that another machine left in a working
+     * set are here. Reads only; nothing is taken.
+     *
+     * <p>For a working set this machine does not hold, the other machine is
+     * the one in the record. For one it does hold, as after a recall, it
+     * is the machine that announced giving the working set up just before.
+     *
+     * @param workingSet the working-set name
+     * @param wait       how long to wait for the files at most; zero to
+     *                   ask once
+     * @return exit 0 when the files are here or there is nothing to wait
+     *         for, 1 when they are known not to be, 3 when it cannot be
+     *         told; the reason is on standard output
+     */
+    public Outcome files(String workingSet, Duration wait) {
+        StringBuilder err = new StringBuilder();
+        Optional<String> me = machineId(err);
+        if (me.isEmpty()) {
+            return new Outcome(2, "", err.toString());
+        }
+        Instant end = Instant.now().plus(wait);
+        while (true) {
+            WorkingSetFiles.Arrival arrival = arrivalOfPrevious(workingSet,
+                    me.get(), err);
+            boolean settled = arrival.answer() == Answer.HERE
+                    || arrival.answer() == Answer.NOT_SYNCED;
+            if (settled || !Instant.now().isBefore(end)
+                    || !pause(FILES_POLL_MILLIS)) {
+                int exit = settled ? 0
+                        : arrival.answer() == Answer.NOT_YET ? 1 : 3;
+                String detail = arrival.detail().isEmpty()
+                        ? "No other machine's files to wait for."
+                        : arrival.detail();
+                return new Outcome(exit, detail + '\n', err.toString());
+            }
+        }
+    }
+
+    /**
+     * Announces how far this machine's files are in a working set that
+     * another machine recalled from it, once the last of them are saved.
+     *
+     * @param workingSet the working-set name
+     * @return exit 0 when announced; 1 when no other machine holds it
+     */
+    public Outcome announce(String workingSet) {
+        StringBuilder err = new StringBuilder();
+        Optional<String> me = machineId(err);
+        if (me.isEmpty()) {
+            return new Outcome(2, "", err.toString());
+        }
+        Optional<LeaseRecord> record = LeaseRecord.read(leaseFile(workingSet))
+                .filter(r -> r.state() == RecordState.HELD
+                        && !r.holder().equals(me.get()));
+        if (record.isEmpty()) {
+            err.append("not recalled by another machine — nothing announced\n");
+            return new Outcome(1, "", err.toString());
+        }
+        // A recall moves the epoch on by one.
+        files.announce(workingSet, me.get(), record.get().epoch() - 1);
+        return new Outcome(0, "announced " + workingSet + '\n',
+                err.toString());
+    }
+
+    private WorkingSetFiles.Arrival arrivalOfPrevious(
+            String workingSet, String me, StringBuilder err) {
+        String state = state(workingSet, err);
+        Optional<LeaseRecord> record = LeaseRecord.read(leaseFile(workingSet));
+        if ("LIVE".equals(state)) {
+            return new WorkingSetFiles.Arrival(Answer.UNKNOWN,
+                    record.map(LeaseRecord::holder).orElse("")
+                            + " still holds this working set.");
+        }
+        if (!"MINE".equals(state)) {
+            return arrivalForTake(workingSet, me, err);
+        }
+        long before = record.get().epoch() - 1;
+        Optional<FilesAnnouncement> previous =
+                FilesAnnouncement.read(ikeDev, workingSet)
+                        .filter(a -> a.epoch() == before
+                                && !a.machine().equals(me));
+        if (previous.isPresent()) {
+            return files.arrival(workingSet, previous.get().machine(),
+                    before, true);
+        }
+        return new WorkingSetFiles.Arrival(Answer.UNKNOWN,
+                "No machine has said how far its files were when it gave "
+                        + "this working set up.");
+    }
+
+    /**
+     * Asks whether the files of the machine that had a free or expired
+     * working set are here. One that this machine had last needs no
+     * asking, and one that is held is not for the taking.
+     */
+    private WorkingSetFiles.Arrival arrivalForTake(
+            String workingSet, String me, StringBuilder err) {
+        String state = state(workingSet, err);
+        if (!"FREE".equals(state) && !"EXPIRED".equals(state)) {
+            return NOT_ASKED;
+        }
+        return LeaseRecord.read(leaseFile(workingSet))
+                .filter(r -> !r.holder().equals(me))
+                .map(r -> files.arrival(workingSet, r.holder(), r.epoch(),
+                        r.state() == RecordState.RETURNED))
+                .orElse(NOT_ASKED);
+    }
+
+    private static String notHere(String workingSet,
+                                  WorkingSetFiles.Arrival arrival) {
+        return "Working set '" + workingSet + "' is free, but its files are "
+                + "not all here yet, so it was not taken.\n"
+                + arrival.detail() + '\n'
+                + "Try again in a moment. To wait for the files:\n"
+                + "  ~/ike-dev/scripts/lease.sh files '" + workingSet
+                + "' --wait 120\n"
+                + "Working without them can lose edits, so it is the human's "
+                + "call — ask before running:\n"
+                + "  ~/ike-dev/scripts/lease.sh take '" + workingSet
+                + "' --without-files\n";
+    }
+
+    /**
      * Makes this machine the holder when that needs no human decision —
      * the single call for enforcement points.
      *
      * @param workingSet the working-set name
      * @param confirm    read the record back after the settle window
-     * @return exit 0 held; 1 live-elsewhere or race lost (stdout carries
-     *         the deny reason); 2 no identity
+     * @return exit 0 held; 1 live elsewhere, race lost, or files still to
+     *         come (stdout carries the deny reason); 2 no identity
      */
     public Outcome ensure(String workingSet, boolean confirm) {
         StringBuilder out = new StringBuilder();
@@ -278,7 +474,16 @@ public final class LeaseProtocol {
                 return new Outcome(0, out.toString(), err.toString());
             }
             case "FREE", "EXPIRED" -> {
-                Outcome taken = take(workingSet, true, confirm);
+                // Asked here and not left to take, because this verb's
+                // callers read the reason from standard output.
+                WorkingSetFiles.Arrival arrival = machineId(new StringBuilder())
+                        .map(me -> arrivalForTake(workingSet, me, err))
+                        .orElse(NOT_ASKED);
+                if (arrival.answer() == Answer.NOT_YET) {
+                    return new Outcome(1, out + notHere(workingSet, arrival),
+                            err.toString());
+                }
+                Outcome taken = take(workingSet, true, confirm, true);
                 return new Outcome(taken.exitCode() == 0 ? 0 : 1,
                         out + taken.stdout(), err + taken.stderr());
             }
@@ -364,8 +569,11 @@ public final class LeaseProtocol {
         // return whose history has not been written.
         List<RepoStamp> stamps = RefStamper.collect(ikeDev, workingSet);
         refreshBundles(workingSet, record, me.get(), stamps, true, err);
-        write(workingSet, RecordState.RETURNED, me.get(),
-                record.map(LeaseRecord::epoch).orElse(0L),
+        // Announced before the record says "returned", so the next machine
+        // never finds the one without the other for long.
+        long epoch = record.map(LeaseRecord::epoch).orElse(0L);
+        files.announce(workingSet, me.get(), epoch);
+        write(workingSet, RecordState.RETURNED, me.get(), epoch,
                 record.map(LeaseRecord::acquired).orElse(""),
                 ISO.format(Instant.now()),
                 stamps);
@@ -555,11 +763,7 @@ public final class LeaseProtocol {
             out.append("confirming (waiting ").append(settleSeconds)
                     .append("s for the sync layer)…\n");
         }
-        try {
-            Thread.sleep(settleSeconds * 1000L);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        pause(settleSeconds * 1000L);
         String state = state(workingSet, err);
         if ("MINE".equals(state)) {
             if (!quiet) {
@@ -574,6 +778,21 @@ public final class LeaseProtocol {
         err.append("  Do not write to this working set; take it again "
                 + "deliberately if you meant to have it.\n");
         return false;
+    }
+
+    /**
+     * Sleeps.
+     *
+     * @return {@code false} when interrupted
+     */
+    private static boolean pause(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     /**
@@ -623,7 +842,7 @@ public final class LeaseProtocol {
             Files.move(tmp, leaseFile(workingSet),
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE);
-            SyncthingNudge.nudge(home);
+            SyncthingNudge.nudge(ikeDev, home);
         } catch (IOException e) {
             // The shell's mv failure surfaced as a failed command; the
             // caller's exit code carries it. Nothing more to do here.

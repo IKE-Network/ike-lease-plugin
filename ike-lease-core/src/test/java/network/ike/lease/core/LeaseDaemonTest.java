@@ -92,6 +92,23 @@ class LeaseDaemonTest {
     }
 
     @Test
+    void gcTakesAnnouncementsWithNeitherRecordNorWorkingSet()
+            throws Exception {
+        LeaseDaemon daemon = daemon(ws -> "");
+        Files.createDirectories(ikeDev.resolve("has-tree"));
+        record("has-record", "held", OTHER, 1, stamp(60));
+        for (String ws : List.of("has-tree", "has-record", "gone")) {
+            FilesAnnouncement.scanning(ws, OTHER, "DEVICE", 1).write(ikeDev);
+        }
+
+        daemon.pass(false);
+
+        assertTrue(FilesAnnouncement.read(ikeDev, "has-tree").isPresent());
+        assertTrue(FilesAnnouncement.read(ikeDev, "has-record").isPresent());
+        assertTrue(FilesAnnouncement.read(ikeDev, "gone").isEmpty());
+    }
+
+    @Test
     void gcSparesLiveRecordsWhoseTreeMayStillBeSyncing() throws Exception {
         LeaseDaemon daemon = daemon(ws -> "");
         record("still-syncing", "held", OTHER, 1, stamp(60));

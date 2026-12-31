@@ -11,6 +11,8 @@
         Enforces single-writer working-set leases across Syncthing-paired
         machines. Opening a project takes its lease and closing it returns
         it; a lease held live by another machine raises a recall dialog.
+        A working set that another machine had is taken once its last edits
+        have arrived.
         When this machine is fenced by a recall elsewhere, open documents
         are saved and the project is closed so the work reaches the machine
         that recalled it.
