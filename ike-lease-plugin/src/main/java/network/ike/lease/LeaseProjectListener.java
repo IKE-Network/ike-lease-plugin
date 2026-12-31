@@ -77,6 +77,7 @@ public final class LeaseProjectListener implements ProjectManagerListener {
         // decline path closes the project, and a close during startup
         // wedges the IDE (ike-issues#1077).
         if (lease.status(workingSet) == LeaseState.LIVE) {
+            LeaseWatcher.awaitDecision(project);
             LeaseWatcher.runWhenFullyOpened(project,
                     () -> askToRecall(project, lease, workingSet, false));
             return;
@@ -123,6 +124,7 @@ public final class LeaseProjectListener implements ProjectManagerListener {
                     // operator is told which one happened — on the same
                     // fully-opened gate as every recall decision
                     // (ike-issues#1077).
+                    LeaseWatcher.awaitDecision(project);
                     LeaseWatcher.runWhenFullyOpened(project, () ->
                             askToRecall(project, lease, workingSet, true));
                 }
@@ -190,7 +192,9 @@ public final class LeaseProjectListener implements ProjectManagerListener {
                         + "Recall it?",
                 lostRace ? "Working Set Was Taken Elsewhere" : "Working Set Is Leased Elsewhere",
                 "Recall", "Close Project", Messages.getQuestionIcon());
-        if (choice == Messages.YES && lease.recall(workingSet)) {
+        boolean recalled = choice == Messages.YES && lease.recall(workingSet);
+        LeaseWatcher.decided(project);
+        if (recalled) {
             LeaseNotifier.info(project, "Lease recalled",
                     workingSet + " is now held by " + lease.machineId()
                             + ". The other machine will save and close it.");

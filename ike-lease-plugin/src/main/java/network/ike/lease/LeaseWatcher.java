@@ -53,6 +53,14 @@ public final class LeaseWatcher implements Disposable {
     private static final Set<Project> STANDING_DOWN = Collections.synchronizedSet(
             Collections.newSetFromMap(new WeakHashMap<>()));
 
+    /**
+     * Projects whose recall dialog is still to be answered. Another machine
+     * holds their working set, so a sweep would stand them down. That is
+     * the person's decision until they have made it.
+     */
+    private static final Set<Project> DECIDING = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<>()));
+
     private volatile boolean running = true;
     private Thread thread;
 
@@ -122,7 +130,8 @@ public final class LeaseWatcher implements Disposable {
     void reconcileOpenProjects(LeaseCli lease) {
         for (Project project : ProjectManager.getInstance().getOpenProjects()) {
             String basePath = project.getBasePath();
-            if (basePath == null || project.isDisposed()) {
+            if (basePath == null || project.isDisposed()
+                    || DECIDING.contains(project)) {
                 continue;
             }
             String workingSet = lease.resolve(Path.of(basePath));
@@ -192,6 +201,13 @@ public final class LeaseWatcher implements Disposable {
                 if (project.isDisposed()) {
                     return;
                 }
+                // What the watcher saw can be out of date by now: a recall
+                // dialog keeps this waiting, and the answer may have been
+                // to recall. Closing then would return the lease at once.
+                if (recalled && (DECIDING.contains(project)
+                        || lease.status(workingSet) != LeaseState.LIVE)) {
+                    return;
+                }
                 FileDocumentManager.getInstance().saveAllDocuments();
                 LeaseProjectListener.LeaseNotifier.warn(project,
                         "Stood down: " + workingSet,
@@ -207,6 +223,25 @@ public final class LeaseWatcher implements Disposable {
                 STANDING_DOWN.remove(project);
             }
         });
+    }
+
+    /**
+     * Leaves a project alone until {@link #decided}: its recall dialog is
+     * about to be shown.
+     *
+     * @param project the project whose working set another machine holds
+     */
+    static void awaitDecision(Project project) {
+        DECIDING.add(project);
+    }
+
+    /**
+     * Ends {@link #awaitDecision}, once the answer has taken effect.
+     *
+     * @param project the project the person has decided about
+     */
+    static void decided(Project project) {
+        DECIDING.remove(project);
     }
 
     /**
