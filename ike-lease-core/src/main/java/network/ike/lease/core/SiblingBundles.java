@@ -137,8 +137,11 @@ final class SiblingBundles {
      * Writes a bundle for every member repository on a branch other than
      * {@code main}, holding the branch's commits not on the member's
      * local {@code main}; removes bundles for members with nothing to
-     * carry. Problems are collected, never thrown: the lease write that
-     * follows must not depend on git.
+     * carry. A member whose files are here without git state keeps its
+     * bundle: this machine cannot write another, and the bundle may be the
+     * only copy of those commits away from the machine that made them.
+     * Problems are collected, never thrown: the lease write that follows
+     * must not depend on git.
      *
      * @param ikeDev the development-folder root
      * @param name   the sibling's working-set name
@@ -209,9 +212,11 @@ final class SiblingBundles {
                         + ": cannot place bundle: " + e.getMessage());
             }
         }
-        for (Path stale : list(ikeDev, name)) {
-            if (!kept.contains(stale.getFileName().toString())) {
-                deleteQuietly(stale);
+        for (Path bundle : list(ikeDev, name)) {
+            String file = bundle.getFileName().toString();
+            if (!kept.contains(file) && !WorkingSetRepos.isBareTree(
+                    root.resolve(memberPath(file)))) {
+                deleteQuietly(bundle);
             }
         }
         return problems;

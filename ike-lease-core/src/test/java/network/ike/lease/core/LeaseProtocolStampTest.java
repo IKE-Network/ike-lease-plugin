@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * a write by the current holder refreshes the stamps from its
  * repositories, a write that changes the holder carries the previous
  * record's stamps forward — they are the taker's alignment target — and
- * siblings are stamped like roots (IKE-Network/ike-issues#1216).
+ * siblings are stamped like roots (IKE-Network/ike-issues#1216). A holder
+ * without a repository's git state cannot refresh its stamp, and leaves the
+ * earlier one in place.
  */
 class LeaseProtocolStampTest {
 
@@ -31,6 +33,8 @@ class LeaseProtocolStampTest {
     private static final String OTHER = "Other-Machine-ZZZZ";
     private static final String SHA_A =
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private static final String SHA_B =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     private final GitRunner git = new ProcessGitRunner();
 
@@ -139,9 +143,91 @@ class LeaseProtocolStampTest {
                 "a sibling's history now travels (ike-issues#1216)");
     }
 
+    @Test
+    void returnWithoutGitStateKeepsTheEarlierStamp() throws IOException {
+        LeaseProtocol protocol = protocol();
+        List<RepoStamp> theirs = takenWithoutGitState(protocol);
+
+        assertEquals(0, protocol.returnLease("my-ws").exitCode());
+
+        LeaseRecord record = record("my-ws");
+        assertEquals(RecordState.RETURNED, record.state());
+        assertEquals(theirs, record.stamps(),
+                "a machine that never had the repository's .git cannot say "
+                        + "where it stands, so the last word stays");
+    }
+
+    @Test
+    void renewWithoutGitStateKeepsTheEarlierStamp() throws IOException {
+        LeaseProtocol protocol = protocol();
+        List<RepoStamp> theirs = takenWithoutGitState(protocol);
+
+        assertEquals(0, protocol.renew("my-ws").exitCode());
+
+        assertEquals(theirs, record("my-ws").stamps());
+    }
+
+    @Test
+    void takingAgainWithoutGitStateKeepsTheEarlierStamp()
+            throws IOException {
+        LeaseProtocol protocol = protocol();
+        List<RepoStamp> theirs = takenWithoutGitState(protocol);
+
+        assertEquals(0, protocol.take("my-ws", true, false).exitCode());
+
+        assertEquals(theirs, record("my-ws").stamps());
+    }
+
+    @Test
+    void anEmptyGitFolderIsNotGitState() throws IOException {
+        LeaseProtocol protocol = protocol();
+        List<RepoStamp> theirs = takenWithoutGitState(protocol);
+        Files.createDirectories(ikeDev.resolve("my-ws/.git"));
+
+        assertEquals(0, protocol.returnLease("my-ws").exitCode());
+
+        assertEquals(theirs, record("my-ws").stamps(),
+                "the sync layer carries the empty .git folder itself");
+    }
+
+    @Test
+    void eachRepositoryIsStampedByWhatIsHere() throws IOException {
+        LeaseProtocol protocol = protocol();
+        Path present = repo(ikeDev.resolve("my-ws/b-present"), "main");
+        Files.createDirectories(ikeDev.resolve("my-ws/a-bare"));
+        writeRecord(new LeaseRecord("my-ws", RecordState.RETURNED, OTHER, 4,
+                stamp(600), stamp(60), "PT10M",
+                List.of(new RepoStamp(".", "main", SHA_A),
+                        new RepoStamp("a-bare", "topic", SHA_B),
+                        new RepoStamp("b-present", "main", SHA_A),
+                        new RepoStamp("c-removed", "main", SHA_B))));
+        assertEquals(0, protocol.take("my-ws", true, false).exitCode());
+
+        assertEquals(0, protocol.returnLease("my-ws").exitCode());
+
+        assertEquals(List.of(new RepoStamp(".", "main", SHA_A),
+                        new RepoStamp("a-bare", "topic", SHA_B),
+                        new RepoStamp("b-present", "main",
+                                revParse(present, "HEAD"))),
+                record("my-ws").stamps(),
+                "present: refreshed; here without .git: kept; "
+                        + "folder gone: dropped");
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /** Takes a working set that is here as files only; returns its stamps. */
+    private List<RepoStamp> takenWithoutGitState(LeaseProtocol protocol)
+            throws IOException {
+        Files.createDirectories(ikeDev.resolve("my-ws"));
+        List<RepoStamp> theirs = List.of(new RepoStamp(".", "main", SHA_A));
+        writeRecord(new LeaseRecord("my-ws", RecordState.RETURNED, OTHER, 4,
+                stamp(600), stamp(60), "PT10M", theirs));
+        assertEquals(0, protocol.take("my-ws", true, false).exitCode());
+        return theirs;
+    }
 
     private LeaseRecord record(String ws) {
         return LeaseRecord.read(ikeDev.resolve("leases")

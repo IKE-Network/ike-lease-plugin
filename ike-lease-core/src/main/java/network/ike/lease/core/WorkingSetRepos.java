@@ -24,6 +24,11 @@ final class WorkingSetRepos {
     /** How deep member discovery looks below the working-set root. */
     private static final int MEMBER_DISCOVERY_DEPTH = 3;
 
+    /** Member paths in discovery order: the root (empty) first, then by depth. */
+    static final Comparator<String> SHALLOWEST_FIRST = Comparator
+            .comparingInt((String member) -> member.split("/", -1).length)
+            .thenComparing(Comparator.naturalOrder());
+
     private WorkingSetRepos() { }
 
     /**
@@ -42,10 +47,7 @@ final class WorkingSetRepos {
             members.add("");
         }
         collect(root, root, 0, members, progress);
-        members.sort(Comparator
-                .comparingInt((String member) ->
-                        member.split("/", -1).length)
-                .thenComparing(Comparator.naturalOrder()));
+        members.sort(SHALLOWEST_FIRST);
         return members;
     }
 
@@ -93,5 +95,19 @@ final class WorkingSetRepos {
         // measured fleet-wide 2026-08-22: every root and sibling on both
         // peer machines was a husk, invisible to an existence check.
         return Files.isRegularFile(git) || Files.exists(git.resolve("HEAD"));
+    }
+
+    /**
+     * Reports whether a repository's files are here without its git state,
+     * as the sync layer delivers them. Such a machine cannot say anything
+     * about the repository's history, so it must leave what the last
+     * holder recorded about it alone.
+     *
+     * @param directory the repository's directory
+     * @return {@code true} when the directory exists and
+     *         {@link #hasGit} is false for it
+     */
+    static boolean isBareTree(Path directory) {
+        return Files.isDirectory(directory) && !hasGit(directory);
     }
 }

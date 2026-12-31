@@ -76,7 +76,9 @@ state, tree-untouched in both directions:
   holder wrote into the lease record at renew/release — fetch, move
   the branch ref and HEAD, `reset --mixed`; the tip wins over a stale
   stamp, unpushed history is reported and never chased, and local-only
-  divergence refuses the move rather than orphaning commits.
+  divergence refuses the move rather than orphaning commits. A holder
+  that has a repository's files but not its `.git` leaves the earlier
+  stamp, and a sibling's history bundle, in place.
 
 Closing a project releases its lease, so the next machine to open it
 acquires in silence rather than meeting a dialog.

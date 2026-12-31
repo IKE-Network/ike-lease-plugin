@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 
@@ -58,6 +59,39 @@ final class RefStamper {
             String stampPath = member.isEmpty() ? "." : member;
             stamp(repoDir, stampPath).ifPresent(stamps::add);
         }
+        return stamps;
+    }
+
+    /**
+     * Collects the current ref positions as {@link #collect(Path, String)}
+     * does, and keeps the earlier stamp of every repository whose folder is
+     * here without git state.
+     *
+     * <p>{@code .git} never syncs, so a machine that has not materialized a
+     * repository cannot say where it stands. It can still hold the lease,
+     * for example after a single Claude command. Its renew or return must
+     * then leave the previous holder's stamp in place: that stamp may be
+     * the only word of a commit that is not pushed yet. A repository whose
+     * folder is gone keeps no stamp.
+     *
+     * @param ikeDev     the development-folder root
+     * @param workingSet the working-set directory name
+     * @param earlier    the stamps in the record about to be replaced
+     * @return one stamp per repository that is readable here or was
+     *         stamped earlier and is not materialized here, {@code .} first
+     */
+    static List<RepoStamp> collect(Path ikeDev, String workingSet,
+                                   List<RepoStamp> earlier) {
+        List<RepoStamp> stamps = new ArrayList<>(collect(ikeDev, workingSet));
+        Path root = ikeDev.resolve(workingSet);
+        for (RepoStamp stamp : earlier) {
+            if (WorkingSetRepos.isBareTree(root.resolve(stamp.path()))) {
+                stamps.add(stamp);
+            }
+        }
+        stamps.sort(Comparator.comparing(
+                stamp -> ".".equals(stamp.path()) ? "" : stamp.path(),
+                WorkingSetRepos.SHALLOWEST_FIRST));
         return stamps;
     }
 

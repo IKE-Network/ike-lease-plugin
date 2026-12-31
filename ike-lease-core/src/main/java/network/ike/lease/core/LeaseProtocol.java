@@ -244,17 +244,18 @@ public final class LeaseProtocol {
 
         // Ref stamps (IKE-Network/ike-issues#1069): a write by the current
         // holder refreshes them from the repositories — the holder's disk
-        // is the truth. A write that CHANGES the holder carries the read
-        // record's stamps forward instead: they describe the previous
-        // holder's refs, which is exactly the alignment target the taker
-        // is about to need, and the taker's own repositories are stale at
-        // this moment by definition.
+        // is the truth, except for a repository with no git state here,
+        // whose earlier stamp stays. A write that CHANGES the holder
+        // carries the read record's stamps forward instead: they describe
+        // the previous holder's refs, which is exactly the alignment target
+        // the taker is about to need, and the taker's own repositories are
+        // stale at this moment by definition.
         List<RepoStamp> carried = record.map(LeaseRecord::stamps)
                 .orElse(List.of());
         switch (state) {
             case "MINE" -> {
                 List<RepoStamp> stamps = RefStamper.collect(ikeDev,
-                        workingSet);
+                        workingSet, carried);
                 refreshBundles(workingSet, record, me.get(), stamps, false,
                         err);
                 write(workingSet, RecordState.HELD, me.get(), epoch,
@@ -523,7 +524,8 @@ public final class LeaseProtocol {
         }
         Optional<LeaseRecord> record = LeaseRecord.read(leaseFile(workingSet));
         String me = machineId(err).orElse("");
-        List<RepoStamp> stamps = RefStamper.collect(ikeDev, workingSet);
+        List<RepoStamp> stamps = RefStamper.collect(ikeDev, workingSet,
+                record.map(LeaseRecord::stamps).orElse(List.of()));
         refreshBundles(workingSet, record, me, stamps, false, err);
         write(workingSet, RecordState.HELD, me,
                 record.map(LeaseRecord::epoch).orElse(0L),
@@ -567,7 +569,8 @@ public final class LeaseProtocol {
         // sibling the bundles carry the commits themselves (#1216); they
         // are written before the record, so a record never announces a
         // return whose history has not been written.
-        List<RepoStamp> stamps = RefStamper.collect(ikeDev, workingSet);
+        List<RepoStamp> stamps = RefStamper.collect(ikeDev, workingSet,
+                record.map(LeaseRecord::stamps).orElse(List.of()));
         refreshBundles(workingSet, record, me.get(), stamps, true, err);
         // Announced before the record says "returned", so the next machine
         // never finds the one without the other for long.

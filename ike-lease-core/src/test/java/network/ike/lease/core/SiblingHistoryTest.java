@@ -334,6 +334,55 @@ class SiblingHistoryTest {
     }
 
     @Test
+    void aReturnWithoutGitStateKeepsTheHistory() throws IOException {
+        String aHead = siblingArrivesBareOnBAfterItsParentMovedOn();
+
+        // B's Claude fence takes the sibling and returns it, and nothing
+        // materialized it in between.
+        take(b);
+        assertEquals(0, b.protocol().returnLease(SIBLING).exitCode());
+
+        assertTrue(Files.isRegularFile(bundleFile(b)),
+                "B cannot write A's history again, so it must not remove it");
+        assertEquals(List.of(new RepoStamp(".", BRANCH, aHead)),
+                LeaseRecord.read(b.ikeDev().resolve("leases/" + SIBLING
+                        + ".lease")).orElseThrow().stamps());
+        assertEquals(0, cli("materialize"));
+        assertEquals(aHead, head(b.sibling()),
+                "and it still aligns to A's last commit");
+    }
+
+    @Test
+    void aRenewWithoutGitStateKeepsTheHistory() throws IOException {
+        siblingArrivesBareOnBAfterItsParentMovedOn();
+        take(b);
+
+        assertEquals(0, b.protocol().renew(SIBLING).exitCode());
+
+        assertTrue(Files.isRegularFile(bundleFile(b)));
+    }
+
+    @Test
+    void aRemovedMembersBundleStillGoes() throws IOException {
+        siblingArrivesBareOnBAfterItsParentMovedOn();
+        Path bare = b.sibling().resolve("nested/bare-member");
+        Files.createDirectories(bare);
+        Path directory = bundleFile(b).getParent();
+        Path kept = directory.resolve(
+                SiblingBundles.fileName("nested/bare-member"));
+        Path removed = directory.resolve(SiblingBundles.fileName("gone"));
+        write(kept, "a member that is here as files only\n");
+        write(removed, "a member that was removed\n");
+        take(b);
+
+        assertEquals(0, b.protocol().returnLease(SIBLING).exitCode());
+
+        assertTrue(Files.isRegularFile(kept));
+        assertFalse(Files.exists(removed),
+                "a member whose folder is gone leaves no bundle behind");
+    }
+
+    @Test
     void aMemberWithNothingBeyondMainHasNoBundle() throws IOException {
         take(a);
         assertEquals(0, a.protocol().returnLease(SIBLING).exitCode());
